@@ -2,11 +2,11 @@ import {test, before, after} from 'node:test';
 import assert from 'node:assert/strict';
 import {once} from 'node:events';
 import express from 'express';
-import {serveSpeech} from '../server/services/sarvamTTSService.ts';
+import {serveSpeech, speechStatus} from '../server/services/sarvamTTSService.ts';
 import {BRAND} from '../shared/brand.ts';
 import {speechDefaults} from '../shared/voice.ts';
 import {segments, playSarvam} from '../src/services/sarvamSpeech.ts';
-import {configureSpeech, speakText, stopSpeaking, attemptAutoSpeak} from '../src/services/speech.ts';
+import {configureSpeech, speakText, stopSpeaking, attemptAutoSpeak, previewSpeech, getVoiceNotice} from '../src/services/speech.ts';
 import {wakeBlocked} from '../src/services/voiceInputPolicy.ts';
 import {locateForMemory} from '../server/services/visionService.ts';
 
@@ -47,6 +47,27 @@ test('cloud route refuses missing keys, cross-site calls, public hosts and overs
     {...good,speaker:'unknown'},{...good,url:'test'},{...good,language:'XX'}]) {
     assert.equal((await post(body)).status,400);
   }
+});
+test('the voice status identifies a missing key without exposing it', () => {
+  const req = {headers:{host:'localhost:3000'},socket:{remoteAddress:'127.0.0.1'}};
+  assert.equal(speechStatus(req).issue,'key');
+  assert.equal(speechStatus({...req,headers:{host:'untrusted.invalid'}}).issue,'origin');
+});
+test('Simran shorthand with legacy Bulbul v3 selects the working English voice', async t => {
+  process.env.SARVAM_TTS_SPEAKER = 'Simran';
+  process.env.SARVAM_TTS_MODEL = 'bulbul:v3';
+  t.after(()=>{delete process.env.SARVAM_TTS_SPEAKER; delete process.env.SARVAM_TTS_MODEL;});
+  let sent;
+  provider(t,async (_,init)=>{
+    sent=JSON.parse(init.body);
+    return new Response(bytes,{headers:{'Content-Type':'audio/mpeg'}});
+  });
+  const response = await post({text:'Voice check'});
+  assert.equal(response.status,200);
+  await response.arrayBuffer();
+  assert.equal(sent.speaker,'simran_en_customer');
+  assert.equal(sent.language_code,'en-IN');
+  assert.equal(sent.model,'bulbul:v4-flash');
 });
 test('stream forwards the requested contract and starts before the final chunk', async t => {
   let complete;
@@ -100,7 +121,9 @@ test('authentication, credit, rate limit, network and malformed audio errors are
   for(status of [401,402,429,500,200,0]){
     const r = await post({text:'Private turn'});
     assert.equal(r.status,status===429?429:502);
-    assert.ok(!(await r.text()).includes(fakeKey));
+    const body = await r.text();
+    assert.ok(!body.includes(fakeKey));
+    assert.equal(JSON.parse(body).issue,({401:'auth',402:'credit',429:'limit',0:'network'})[status]??'unavailable');
   }
 });
 test('closing the downstream connection cancels upstream synthesis', async t => {
@@ -146,6 +169,77 @@ function playback(t) {
   return {spoken,players};
 }
 const tick = () => new Promise(resolve=>setImmediate(resolve));
+test('a failed Simran preview reports the error without pretending the browser voice is Simran',async t=>{
+  const {spoken,players}=playback(t);
+  let rejected=true;
+  const calls=t.mock.method(globalThis,'fetch',async()=>rejected
+    ? Response.json({issue:'auth',error:fakeKey},{status:502})
+    : new Response(bytes,{headers:{'Content-Type':'audio/mpeg'}}));
+  const preview=()=>previewSpeech(speechDefaults,()=>speakText('Voice check'));
+  preview();
+  await tick();
+  assert.match(getVoiceNotice(),/rejected the key/);
+  assert.ok(!getVoiceNotice().includes(fakeKey));
+  assert.equal(spoken.length,0);
+  assert.equal(wakeBlocked(),false);
+  rejected=false;
+  preview();
+  await tick();
+  assert.equal(calls.mock.callCount(),2);
+  assert.match(getVoiceNotice(),/playback started with Simran/);
+  players.at(-1).dispatchEvent(new Event('ended'));
+  await tick();
+  assert.equal(wakeBlocked(),false);
+});
+
+test('unsupported MP3 streaming retries the same audio as a file without a second request',async t=>{
+  const {spoken,players}=playback(t);
+  class IncompatibleMedia extends EventTarget {
+    static isTypeSupported(){return true;}
+    addSourceBuffer(){throw Error('Codec unavailable');}
+  }
+  window.MediaSource=globalThis.MediaSource=IncompatibleMedia;
+  t.after(()=>{delete globalThis.MediaSource;});
+  const create=URL.createObjectURL;
+  t.mock.method(URL,'createObjectURL',input=>{
+    if(input instanceof IncompatibleMedia){
+      queueMicrotask(()=>input.dispatchEvent(new Event('sourceopen')));
+      return 'blob:stream';
+    }
+    return create(input);
+  });
+  t.mock.method(Audio.prototype,'play',async function(){
+    if(this.src!=='blob:stream')this.onplaying?.();
+  });
+  const calls=t.mock.method(globalThis,'fetch',async()=>new Response(bytes,{headers:{'Content-Type':'audio/mpeg'}}));
+  assert.equal(await attemptAutoSpeak('Voice check'),'started');
+  assert.equal(calls.mock.callCount(),1);
+  assert.equal(spoken.length,0);
+  assert.notEqual(players[0].src,'blob:stream');
+  players[0].dispatchEvent(new Event('ended'));
+  await tick();
+  assert.equal(wakeBlocked(),false);
+});
+
+test('a manual Sarvam preview bypasses the cooldown after a rejected automatic greeting',async t=>{
+  const {spoken,players}=playback(t);
+  let calls=0;
+  t.mock.method(globalThis,'fetch',async()=>++calls===1
+    ? Response.json({issue:'network'},{status:502})
+    : new Response(bytes,{headers:{'Content-Type':'audio/mpeg'}}));
+  speakText('First welcome');
+  await tick();
+  assert.equal(spoken.length,1);
+  assert.match(getVoiceNotice(),/reach Sarvam/);
+  spoken[0].onend();
+  previewSpeech(speechDefaults,()=>speakText('Simran'));
+  await tick();
+  assert.equal(calls,2);
+  assert.equal(spoken.length,1);
+  assert.match(getVoiceNotice(),/Simran/);
+  players.at(-1).dispatchEvent(new Event('ended'));
+  await tick();
+});
 test('browser-only choice sends no cloud request and blocked autoplay can be retried', async t => {
   const {spoken}=playback(t);
   configureSpeech({...speechDefaults,speechProvider:'browser'},true);

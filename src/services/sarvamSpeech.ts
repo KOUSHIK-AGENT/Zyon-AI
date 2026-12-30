@@ -1,4 +1,4 @@
-import type { SpeechPreferences } from '../../shared/voice';
+import { voiceIssues, type SpeechPreferences, type VoiceIssue } from '../../shared/voice';
 import type { AudioMeterSnapshot } from './liveConversationEngine';
 
 // Keep a sentence intact when possible. A long OCR line still has a hard limit.
@@ -90,7 +90,15 @@ interface Hooks {
   end: () => void;
   pause: () => void;
   resume: () => void;
-  fallback: (remaining: string) => void;
+  fallback: (remaining: string, issue: VoiceIssue) => void;
+}
+
+class VoiceRequestError extends Error {
+  readonly issue: VoiceIssue;
+  constructor(issue: VoiceIssue) {
+    super(voiceIssues[issue]);
+    this.issue = issue;
+  }
 }
 
 export function playSarvam(text: string, prefs: SpeechPreferences, hooks: Hooks) {
@@ -105,9 +113,11 @@ export function playSarvam(text: string, prefs: SpeechPreferences, hooks: Hooks)
   let paused = false, started = false, playedPart = false, index = 0;
   let currentUrl = '';
   let watchdog: number | undefined;
+  let expire: (error: Error) => void;
+  const timeout = new Promise<never>((_, reject) => { expire = reject; });
   function arm(ms = 7000) {
     window.clearTimeout(watchdog);
-    if (!paused) watchdog = window.setTimeout(() => audio.dispatchEvent(new Event('error')), ms);
+    if (!paused) watchdog = window.setTimeout(() => expire(new VoiceRequestError('timeout')), ms);
   }
   function reset() {
     window.clearTimeout(watchdog);
@@ -132,20 +142,25 @@ export function playSarvam(text: string, prefs: SpeechPreferences, hooks: Hooks)
       signal, method:'POST', cache:'no-store', redirect:'error', credentials:'same-origin',
       headers:{'Content-Type':'application/json','X-Zyon-Voice':'1'},
       body:JSON.stringify({text:part, speaker:prefs.sarvamSpeaker, language:prefs.sarvamLanguage, pace:prefs.sarvamRate}),
-    });
-    if (!res.ok || !res.headers.get('content-type')?.startsWith('audio/mpeg')) throw Error('Voice unavailable');
+    }).catch(() => { throw new VoiceRequestError('api'); });
+    if (!res.ok || !res.headers.get('content-type')?.startsWith('audio/mpeg')) {
+      const reply = await res.json().catch(() => null);
+      const issue = reply?.issue;
+      throw new VoiceRequestError(typeof issue === 'string' && Object.hasOwn(voiceIssues, issue)
+        ? issue as VoiceIssue : 'api');
+    }
     return res;
   }
   async function run() {
     prepareVoiceAudio();
-    let next: Promise<Response | null> | undefined;
+    let next: Promise<Response | Error> | undefined;
     for (; index < parts.length; index++) {
       playedPart = false;
-      arm();
+      arm(15000);
       const response = await (next ?? request(parts[index]));
       next = undefined;
       signal.throwIfAborted();
-      if (!response) throw Error('Speech request failed');
+      if (response instanceof Error) throw response;
       if (!node && context?.state === 'running') {
         analyser = context.createAnalyser();
         analyser.fftSize = 512;
@@ -155,19 +170,6 @@ export function playSarvam(text: string, prefs: SpeechPreferences, hooks: Hooks)
         node = context.createMediaElementSource(audio);
         node.connect(analyser).connect(context.destination);
       }
-      let feed: Promise<void> | undefined;
-      if (window.MediaSource?.isTypeSupported?.('audio/mpeg') && response.body) {
-        const media = new MediaSource();
-        const opening = event(media, 'sourceopen', signal);
-        audio.src = currentUrl = URL.createObjectURL(media);
-        feed = opening.then(() => pump(media, response, signal));
-      } else {
-        const blob = await response.blob();
-        signal.throwIfAborted();
-        if (!blob.size) throw Error('Empty audio');
-        markVoice('buffered');
-        audio.src = currentUrl = URL.createObjectURL(blob);
-      }
       audio.onplaying = () => {
         if (signal.aborted || paused) return;
         arm();
@@ -176,22 +178,48 @@ export function playSarvam(text: string, prefs: SpeechPreferences, hooks: Hooks)
         meter = analyser;
         if (!started) { started = true; markVoice('playing'); hooks.start(); }
         // At most one following sentence group is in flight.
-        if (!signal.aborted && parts[index+1]) next = request(parts[index+1]).catch(() => null);
+        if (!signal.aborted && parts[index+1]) next = request(parts[index+1]).catch(error => error);
       };
       audio.onwaiting = () => arm();
       audio.ontimeupdate = () => { if (audio.currentTime > 0) arm(); };
-      arm();
-      const ended = event(audio, 'ended', signal);
-      await Promise.all([ended, feed, audio.play()]);
+      const play = async (feed?: Promise<void>) => {
+        arm();
+        await Promise.all([event(audio, 'ended', signal), feed, audio.play()]);
+      };
+      const buffered = async (result: Response) => {
+        const blob = await result.blob();
+        signal.throwIfAborted();
+        if (!blob.size) throw Error('Empty audio');
+        markVoice('buffered');
+        audio.src = currentUrl = URL.createObjectURL(blob);
+        await play();
+      };
+      if (window.MediaSource?.isTypeSupported?.('audio/mpeg') && response.body) {
+        // Some browsers advertise MP3 streaming but reject the source buffer.
+        // Reuse the same MP3 as a normal file without a second synthesis call.
+        const backup = response.clone();
+        try {
+          const media = new MediaSource();
+          currentUrl = URL.createObjectURL(media);
+          const opening = event(media, 'sourceopen', signal);
+          audio.src = currentUrl;
+          await play(opening.then(() => pump(media, response, signal)));
+        } catch (error) {
+          if (signal.aborted || playedPart || (error as Error)?.name === 'NotAllowedError') throw error;
+          audio.pause();
+          URL.revokeObjectURL(currentUrl);
+          await buffered(backup);
+        } finally {
+          if (!backup.bodyUsed) void backup.body?.cancel().catch(() => {});
+        }
+      } else {
+        await buffered(response);
+      }
       reset();
     }
   }
   // The provider can stall before headers arrive, including on a prefetched part.
-  const fail = new Promise<never>((_, reject) => {
-    audio.addEventListener('error', () => reject(Error('Speech playback failed')), {signal});
-  });
-  arm();
-  void Promise.race([run(), fail]).then(() => {
+  void Promise.race([run(), timeout]).then(() => {
     if (signal.aborted) return;
     stop();
     hooks.end();
@@ -206,7 +234,7 @@ export function playSarvam(text: string, prefs: SpeechPreferences, hooks: Hooks)
     }
     const remaining = parts.slice(index + Number(playedPart)).join(' ');
     stop();
-    hooks.fallback(remaining);
+    hooks.fallback(remaining, error instanceof VoiceRequestError ? error.issue : 'playback');
   });
   return {
     stop,

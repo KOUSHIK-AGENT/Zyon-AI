@@ -126,7 +126,16 @@ Use **Node.js 24** and npm from the directory containing [package.json](package.
 3. Start the combined web and API server with `npm run dev`. Open [Zyon on localhost](http://localhost:3000/) and check [API health](http://localhost:3000/api/health).
 4. Check **Settings → Services** and **Settings → Voice**. Restart the server and reload the page after environment changes.
 
-For a local production run, execute `npm run build`, set `NODE_ENV` to `production` and run `npm start` from the same directory. Vite preview alone serves only the frontend. Use localhost or HTTPS for camera and microphone access.
+For a local production run, execute `npm run build` and then `npm run preview`. This starts the compiled frontend and the speech API together.
+
+### Hear Simran in VS Code
+
+1. Open the extracted **ZYON** folder containing `package.json`. Run `npm ci` in the integrated terminal once.
+2. Create a file named exactly `.env` beside `package.json`. Set `SARVAM_API_KEY` to your own key in that file. The included `.env.example` is a blank template. Keep the key out of the application code and ZIP.
+3. Start **Zyon with voice server** using [Run and Debug or F5](https://code.visualstudio.com/docs/debugtest/debugging-configuration), or run `npm run dev`. Use the localhost address it prints. VS Code’s **Go Live** button serves files without the speech API.
+4. Under **Settings → Voice**, choose **Sarvam natural voice → English (India) → Simran**. Select **Preview Simran**. If you changed the speaker, select **Use this voice** to save it. **Test browser voice** plays the device’s built-in fallback.
+
+After editing `.env`, stop the server, start it again and reload the browser. A key alone uses the default Simran voice. If preview fails, the message above the speaker selector explains what to check. Ordinary replies can continue with browser speech.
 
 ### Server environment
 
@@ -176,7 +185,7 @@ npm run lint
 npm run build
 ```
 
-**186 tests passed, 0 failed, 0 skipped.** The original baseline was 165 tests. A clean install on Windows with Node.js 24 passed the [test suite](tests/), TypeScript verification and the Vite production build.
+**191 tests passed, 0 failed, 0 skipped.** The original baseline was 165 tests. A clean install on Windows with Node.js 24 passed the [test suite](tests/), TypeScript verification and the Vite production build.
 
 | Check | Observed result |
 | --- | --- |

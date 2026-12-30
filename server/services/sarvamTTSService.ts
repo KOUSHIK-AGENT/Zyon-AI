@@ -2,7 +2,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { once } from 'node:events';
 import { z } from 'zod';
 import { BRAND } from '../../shared/brand.ts';
-import { speechDefaults, languages, firstSpeaker, validSpeaker, type SpeechPreferences } from '../../shared/voice.ts';
+import { speechDefaults, languages, firstSpeaker, validSpeaker, type SpeechPreferences, type VoiceIssue } from '../../shared/voice.ts';
 
 type Request = IncomingMessage & { body?: unknown };
 const schema = z.object({
@@ -15,7 +15,8 @@ const schema = z.object({
 export function voiceDefaults(): SpeechPreferences {
   const lang = languages.find(l => l === process.env.SARVAM_TTS_LANGUAGE) ?? 'en-IN';
   const pace = Number(process.env.SARVAM_TTS_PACE);
-  const speaker = process.env.SARVAM_TTS_SPEAKER?.trim();
+  const configured = process.env.SARVAM_TTS_SPEAKER?.trim().toLowerCase();
+  const speaker = lang === 'en-IN' && configured === 'simran' ? speechDefaults.sarvamSpeaker : configured;
   return { ...speechDefaults, sarvamLanguage: lang,
     sarvamSpeaker: speaker && /^[a-z0-9_]{1,64}$/.test(speaker) ? speaker : firstSpeaker(lang),
     sarvamRate: pace >= .6 && pace <= 1.8 ? pace : 1 };
@@ -35,7 +36,8 @@ function trustedOrigin(req: Request) {
 }
 
 export function speechStatus(req: Request) {
-  return { configured: Boolean(process.env.SARVAM_API_KEY?.trim() && trustedOrigin(req)), defaults: voiceDefaults() };
+  const issue = !trustedOrigin(req) ? 'origin' : !process.env.SARVAM_API_KEY?.trim() ? 'key' : undefined;
+  return { configured: !issue, issue, defaults: voiceDefaults() };
 }
 
 const publicPhrases = new Set<string>([BRAND.camera, BRAND.returning, BRAND.welcome, BRAND.wakeResponse,
@@ -46,30 +48,32 @@ let budget = { until: 0, calls: 0, chars: 0 };
 let active = 0;
 
 export async function serveSpeech(req: Request, res: ServerResponse) {
-  const fail = (status: number) => {
+  const fail = (status: number, issue: VoiceIssue = 'unavailable') => {
     if (res.destroyed || res.writableEnded) return;
     if (res.headersSent) return void res.destroy();
     res.writeHead(status, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ error: 'Natural voice unavailable. Use browser speech.' }));
+    res.end(JSON.stringify({ error: 'Natural voice unavailable.', issue }));
   };
   res.setHeader('Cache-Control','private, no-store, no-transform');
   res.setHeader('X-Content-Type-Options','nosniff');
   if (req.method !== 'POST') return fail(405);
   const origin = trustedOrigin(req);
   if (!origin || req.headers.origin !== origin || req.headers['x-zyon-voice'] !== '1' ||
-      (req.headers['sec-fetch-site'] && req.headers['sec-fetch-site'] !== 'same-origin')) return fail(403);
+      (req.headers['sec-fetch-site'] && req.headers['sec-fetch-site'] !== 'same-origin')) return fail(403, 'origin');
   if (!/^application\/json(?:;|$)/i.test(req.headers['content-type'] ?? '')) return fail(415);
   if (Number(req.headers['content-length']) > 8192) return fail(413);
   const parsed = schema.safeParse(req.body);
   if (!parsed.success) return fail(400);
   const defaults = voiceDefaults();
   const {text, speaker = defaults.sarvamSpeaker, language = defaults.sarvamLanguage, pace = defaults.sarvamRate} = parsed.data;
-  if (!validSpeaker(language, speaker, defaults)) return fail(400);
+  if (!validSpeaker(language, speaker, defaults)) return fail(400, 'voice');
   const apiKey = process.env.SARVAM_API_KEY?.trim();
-  if (!apiKey) return fail(503);
+  if (!apiKey) return fail(503, 'key');
   const defaultPair = language === defaults.sarvamLanguage && speaker === defaults.sarvamSpeaker;
-  const model = (defaultPair && process.env.SARVAM_TTS_MODEL?.trim()) ||
-    (language === 'te-IN' ? 'bulbul:v3' : 'bulbul:v4-flash');
+  const requestedModel = defaultPair && process.env.SARVAM_TTS_MODEL?.trim();
+  // Older local configurations may still pair Simran with Bulbul v3.
+  const model = speaker === speechDefaults.sarvamSpeaker && (!requestedModel || /^bulbul:v[23]$/i.test(requestedModel))
+    ? 'bulbul:v4-flash' : requestedModel || (language === 'te-IN' ? 'bulbul:v3' : 'bulbul:v4-flash');
   const key = publicPhrases.has(text) ? JSON.stringify([text, model, speaker, language, pace]) : null;
   const hit = key && cache.get(key);
   if (hit) {
@@ -81,7 +85,7 @@ export async function serveSpeech(req: Request, res: ServerResponse) {
   if (now >= budget.until) budget = {until:now + 60_000, calls:0, chars:0};
   if (active >= 3 || budget.calls >= 40 || budget.chars + text.length > 14000) {
     res.setHeader('Retry-After','15');
-    return fail(429);
+    return fail(429, 'limit');
   }
   active++;
   budget.calls++;
@@ -99,7 +103,14 @@ export async function serveSpeech(req: Request, res: ServerResponse) {
     });
     if (!response.ok || !response.body || !/^(audio\/(mpeg|mp3)|application\/octet-stream)\b/i.test(response.headers.get('content-type') ?? '')) {
       await response.body?.cancel();
-      return fail(response.status === 429 ? 429 : 502);
+      switch (response.status) {
+        case 401: case 403: return fail(502, 'auth');
+        case 402: return fail(502, 'credit');
+        case 400: case 422: return fail(502, 'voice');
+        case 429: return fail(429, 'limit');
+        case 408: case 504: return fail(502, 'timeout');
+        default: return fail(502);
+      }
     }
     const reader = response.body.getReader();
     abort.signal.addEventListener('abort', () => { void reader.cancel().catch(() => {}); }, {once:true});
@@ -126,7 +137,8 @@ export async function serveSpeech(req: Request, res: ServerResponse) {
     }
     res.end();
   } catch {
-    fail(abort.signal.aborted ? 504 : 502);
+    if (abort.signal.aborted) fail(504, 'timeout');
+    else fail(502, 'network');
   } finally {
     active--;
     clearTimeout(timeout);

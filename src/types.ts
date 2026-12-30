@@ -41,7 +41,7 @@ export interface HindsightStatus {
 }
 
 export interface HealthResponse {
-  speech: { configured: boolean; defaults: SpeechPreferences };
+  speech: { configured: boolean; issue?: 'origin' | 'key'; defaults: SpeechPreferences };
   status: string;
   service: string;
   timestamp: string;

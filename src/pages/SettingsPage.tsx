@@ -1,8 +1,7 @@
-import { speakers, firstSpeaker, type SpeechPreferences, type VoiceLanguage } from '../../shared/voice';
-import { previewSpeech } from '../services/speech';
+import { speakers, firstSpeaker, speakerName, voiceIssues, type SpeechPreferences, type VoiceLanguage } from '../../shared/voice';
 import { BRAND } from '../../shared/brand';
 import { legacyBank } from '../../shared/storage';
-import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
+import { useEffect, useRef, useState, useSyncExternalStore, type KeyboardEvent, type ReactNode } from 'react';
 import {
   Accessibility, AudioLines, Camera, Check, ChevronRight, Compass,
   Minus, Plus, RotateCcw, Server, Volume2,
@@ -10,16 +9,19 @@ import {
 import { updateSettings } from '../services/api';
 import {
   getAvailableVoices,
+  getVoiceNotice,
+  previewSpeech,
+  subscribeVoiceNotice,
   isSpeechRecognitionSupported,
   isSpeechSynthesisSupported,
   subscribeVoicesChanged,
 } from '../services/speech';
 import type { WakeWordStatus } from '../services/wakeWordService';
-import type { AppSettings, HindsightStatus } from '../types';
+import type { AppSettings, HealthResponse, HindsightStatus } from '../types';
 import './settings.css';
 
 interface SettingsPageProps {
-  speech?: { configured: boolean; defaults: SpeechPreferences };
+  speech?: HealthResponse['speech'];
   settings: AppSettings;
   memoryStatus: HindsightStatus | null;
   visionConfigured: boolean;
@@ -191,12 +193,8 @@ export function SettingsPage({
     options.set(speech.defaults.sarvamSpeaker, 'Server default');
   }
   const natural = settings.speechProvider === 'sarvam';
-  const [failed, setFailed] = useState(false);
-  useEffect(() => {
-    const report = () => setFailed(true);
-    window.addEventListener('zyon-voice-fallback', report);
-    return () => window.removeEventListener('zyon-voice-fallback', report);
-  }, []);
+  const notice = useSyncExternalStore(subscribeVoiceNotice, getVoiceNotice, getVoiceNotice);
+  const name = speakerName(sarvamLanguage, sarvamSpeaker);
   const recognitionSupported = isSpeechRecognitionSupported();
   const synthesisSupported = isSpeechSynthesisSupported();
   const wakeActive = wakeWordStatus === undefined
@@ -322,11 +320,10 @@ export function SettingsPage({
                 {natural && <div className="pref-row voice-cloud">
                   <strong><AudioLines aria-hidden="true" size={18} /> Sarvam natural voice</strong>
                   <p className="pref-note">Cloud speech sends text to Sarvam, including memories and text read from images. Choose Browser voice to avoid sending text to Sarvam.</p>
-                  <p className="voice-availability" role="status">{!synthesisSupported && (!speech?.configured || failed)
-                    ? 'Speech playback is unavailable. You can still read responses on screen.'
-                    : !speech?.configured
-                    ? 'Using browser speech. Sarvam needs a server key and a trusted connection.'
-                    : failed ? 'Using browser speech. Select Preview to retry Sarvam.' : 'Sarvam configured. Preview a voice before saving.'}</p>
+                  <p className="voice-availability" role="status">{!speech?.configured
+                    ? `${synthesisSupported ? 'Using browser speech.' : 'Speech playback is unavailable.'} ${voiceIssues[speech?.issue ?? 'api']}`
+                    : settings.speechVolume === 0 ? 'Voice volume is muted. Raise the volume below to hear your preview.'
+                    : notice || `Sarvam key detected. Select Preview ${name} to test playback.`}</p>
                   <div className="voice-pickers">
                     <label>Speech language
                       <select className="field" value={sarvamLanguage} onChange={e => {
@@ -344,12 +341,11 @@ export function SettingsPage({
                   </div>
                   <p className="pref-note">Language controls pronunciation. Questions and answers stay in English.</p>
                   <div className="voice-actions">
-                    <button type="button" className="btn" disabled={!speech?.configured || saving} aria-label="Preview Sarvam voice" onClick={() => {
-                      setFailed(false);
-                      previewSpeech({...settings,sarvamLanguage,sarvamSpeaker}, () => onSpeakText(
+                    <button type="button" className="btn" disabled={!speech?.configured || saving || settings.speechVolume === 0} onClick={() => {
+                      previewSpeech({...settings,speechProvider:'sarvam',sarvamLanguage,sarvamSpeaker}, () => onSpeakText(
                         sarvamLanguage === 'te-IN' ? 'నమస్కారం. మీకు ఎలా సహాయం చేయగలను?' :
                         sarvamLanguage === 'hi-IN' ? 'नमस्ते। मैं आपकी कैसे मदद कर सकती हूँ?' : BRAND.returning, {force:true}));
-                    }}><Volume2 size={18} aria-hidden="true" /> Preview</button>
+                    }}><Volume2 size={18} aria-hidden="true" /> Preview {name}</button>
                     <button type="button" className="btn btn-primary" disabled={!draftVoice || saving}
                       onClick={() => { if (draftVoice) void save(draftVoice).then(() => setDraftVoice(null)); }}>Use this voice</button>
                   </div>
@@ -371,7 +367,7 @@ export function SettingsPage({
                     <button type="button" className="btn" disabled={!synthesisSupported || saving}
                       onClick={() => previewSpeech({...settings, speechProvider:'browser'}, () =>
                         onSpeakText(BRAND.returning, { force: true, voiceName: browserDraft ?? settings.voiceName }))}>
-                      <Volume2 size={19} aria-hidden="true" /> Test voice
+                      <Volume2 size={19} aria-hidden="true" /> Test browser voice
                     </button>
                   </div>
                   {browserDraft !== null && <button className="btn" type="button" disabled={saving}
@@ -441,7 +437,7 @@ export function SettingsPage({
                   <p className="pref-note">The server manages these connections. API keys stay on the server.</p>
                   <dl className="pref-list">
                     <div><dt>Vision & chat</dt><dd>{visionConfigured ? 'AICredits configured' : 'Set AICREDITS_API_KEY on the server'}</dd></div>
-                    <div><dt>Sarvam speech</dt><dd>{!speech ? 'Status unavailable' : speech.configured ? 'Configured' : 'Unavailable on this connection'}</dd></div>
+                    <div><dt>Sarvam speech</dt><dd>{!speech ? 'Status unavailable' : speech.configured ? 'Key detected' : speech.issue === 'key' ? 'Server key missing' : 'Unavailable on this connection'}</dd></div>
                     <div><dt>Memory storage</dt><dd>{!memoryStatus ? 'Status unavailable' :
                       memoryStatus.mode === 'hindsight' ? 'Hindsight' : 'Local SQLite demo'}</dd></div>
                     <div><dt>Hindsight API key</dt><dd>{!memoryStatus ? 'Status unavailable' :

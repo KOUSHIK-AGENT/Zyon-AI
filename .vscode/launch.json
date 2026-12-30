@@ -1,0 +1,21 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "type": "node",
+      "request": "launch",
+      "name": "Zyon with voice server",
+      "cwd": "${workspaceFolder}",
+      "program": "${workspaceFolder}/server.ts",
+      "runtimeArgs": ["--import", "tsx"],
+      "env": { "NODE_ENV": "development" },
+      "console": "internalConsole",
+      "serverReadyAction": {
+        "pattern": "Zyon running on http://localhost:([0-9]+)",
+        "uriFormat": "http://localhost:%s",
+        "action": "openExternally"
+      },
+      "skipFiles": ["<node_internals>/**"]
+    }
+  ]
+}

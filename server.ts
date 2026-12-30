@@ -12,7 +12,7 @@ import { apiRouter } from './server/routes/api.ts';
 import { getDb } from './server/database/sqlite.ts';
 
 const PORT = Number(process.env.PORT || 3000);
-const isProduction = process.env.NODE_ENV === 'production';
+const isProduction = process.env.NODE_ENV === 'production' || process.argv.includes('--preview');
 const localHost = /^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?$/i;
 const privateFile = /(?:^|[/\\])(?:\.env[^/\\]*|\.npmrc|\.yarnrc\.yml|\.git|\.vercel|data|uploads|captures|recordings)(?:[/\\]|$)|\.(?:db|sqlite)[^/\\]*$|\.(?:crt|pem|key|p12|pfx|cer|der|log|har)$/i;
 
@@ -112,6 +112,9 @@ async function startServer() {
     const address = server.address();
     const port = address && typeof address === 'object' ? address.port : PORT;
     console.log(`${BRAND.name} running on http://localhost:${port}`);
+    if (!process.env.SARVAM_API_KEY?.trim()) {
+      console.log('Sarvam voice needs SARVAM_API_KEY in .env beside package.json. Restart after saving the key.');
+    }
   });
 }
 

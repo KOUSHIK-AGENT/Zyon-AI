@@ -1,4 +1,4 @@
-import { speechDefaults, type SpeechPreferences } from '../../shared/voice';
+import { speakerName, speechDefaults, voiceIssues, type SpeechPreferences, type VoiceIssue } from '../../shared/voice';
 import { playSarvam, prepareVoiceAudio, markVoice } from './sarvamSpeech';
 import { canListenDuring, recognitionLanguage, spokenText, suspendStandby } from './voiceInputPolicy';
 import { acquireVoiceInput, startRecognition, type VoiceInput } from './microphone';
@@ -43,9 +43,25 @@ let preview: SpeechPreferences | undefined;
 let natural: ReturnType<typeof playSarvam> | undefined;
 let cancelPending: (() => void) | undefined;
 
+// Keep a sanitized result so Settings can explain a failure during the welcome.
+let voiceNotice = '';
+const subscribers = new Set<() => void>();
+export function getVoiceNotice() { return voiceNotice; }
+export function subscribeVoiceNotice(callback: () => void) {
+  subscribers.add(callback);
+  return () => { subscribers.delete(callback); };
+}
+function notifyVoice(message: string) {
+  voiceNotice = message;
+  subscribers.forEach(callback => callback());
+}
+
 export function configureSpeech(settings: SpeechPreferences, available: boolean) {
   if (preferences.speechProvider !== settings.speechProvider || available !== configured ||
-      preferences.sarvamSpeaker !== settings.sarvamSpeaker) fallbackUntil = 0;
+      preferences.sarvamSpeaker !== settings.sarvamSpeaker || preferences.sarvamLanguage !== settings.sarvamLanguage) {
+    fallbackUntil = 0;
+    notifyVoice('');
+  }
   preferences = settings;
   configured = available;
 }
@@ -146,6 +162,7 @@ type SpeechOptions = {
 
 export function speakText(text: string, options?: SpeechOptions): boolean {
   const prefs = preview ?? preferences;
+  const testingSarvam = preview?.speechProvider === 'sarvam';
   const clean = text.trim();
   if (!clean) { options?.onEnd?.(); return false; }
   if (options?.rememberAsLast !== false) cachedLastSpoken = clean;
@@ -185,23 +202,46 @@ export function speakText(text: string, options?: SpeechOptions): boolean {
       onResume: () => { if (current()) options?.onResume?.(); },
     }, prefs.speechVolume);
   };
+  const onFailure = (rest: string, issue: VoiceIssue) => {
+    if (!current()) return;
+    if (testingSarvam) {
+      // A cloud voice preview must never play a different voice as a substitute.
+      notifyVoice(voiceIssues[issue]);
+      finish();
+      return;
+    }
+    if (!rest) { finish(); return; }
+    const retrySoon = ['timeout', 'network', 'playback', 'api', 'unavailable'].includes(issue);
+    fallbackUntil = Date.now() + (retrySoon ? 5000 : 60000);
+    notifyVoice(voiceIssues[issue]);
+    window.dispatchEvent(new Event('zyon-voice-fallback'));
+    browser(rest);
+  };
+  if (testingSarvam && (!configured || typeof Audio === 'undefined')) {
+    onFailure(clean, !configured ? 'api' : 'playback');
+    return false;
+  }
   if (configured && prefs.speechProvider === 'sarvam' && Date.now() >= fallbackUntil && typeof Audio !== 'undefined') {
     try {
       natural = playSarvam(clean, prefs, {
-        start, end: finish, blocked: finish,
-        pause: () => options?.onPause?.(), resume: () => options?.onResume?.(),
-        fallback: rest => {
+        start: () => {
           if (!current()) return;
-          // A last-segment playback interruption has no unread text. Keep
-          // the selected voice for Repeat instead of forcing browser speech.
-          if (!rest) { finish(); return; }
-          fallbackUntil = Date.now() + 60000;
-          window.dispatchEvent(new Event('zyon-voice-fallback'));
-          browser(rest);
+          notifyVoice(testingSarvam ? `Sarvam playback started with ${speakerName(prefs.sarvamLanguage, prefs.sarvamSpeaker)}.` : '');
+          start();
         },
+        end: finish,
+        blocked: () => {
+          if (testingSarvam) notifyVoice(voiceIssues.playback);
+          finish();
+        },
+        pause: () => options?.onPause?.(), resume: () => options?.onResume?.(),
+        fallback: onFailure,
       });
       return true;
-    } catch { /* Browser audio not available. */ }
+    } catch {
+      onFailure(clean, 'playback');
+      return !testingSarvam && isSpeechSynthesisSupported();
+    }
   }
   return browser(clean);
 }
