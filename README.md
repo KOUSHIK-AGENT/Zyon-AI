@@ -176,7 +176,17 @@ npm run lint
 npm run build
 ```
 
-The Hacknova submission baseline passed **165 tests with 0 failures**. The [test suite](tests/) runs with Node’s test runner and `tsx`. It exercises real local HTTP routes, temporary SQLite data and process restarts. Simulated microphones, recognition events and provider responses cover wake variants, interruption, speech fallback, image processing, consent and cloud deletion failures. These tests do not measure live model accuracy or verify physical devices. The lint script runs TypeScript without emitting files. The build script produces the Vite frontend.
+**186 tests passed, 0 failed, 0 skipped.** The original baseline was 165 tests. A clean install on Windows with Node.js 24 passed the [test suite](tests/), TypeScript verification and the Vite production build.
+
+| Check | Observed result |
+| --- | --- |
+| Automated tests | Local HTTP routes, temporary SQLite databases and process restarts ran with Node’s test runner. Simulated recognition events, devices and provider responses covered wake variants, interruption, speech fallback, images, consent and deletion failures. |
+| Browser walkthrough | The home screen was checked at 1920 × 1080, 1366 × 768, 768 × 1024, 390 × 844 and 360 × 800. A classroom photo uploaded successfully. A fictional observation saved with consent survived a refresh, appeared in search and produced a dated answer with a warning that the item might have moved. |
+| AICredits | The live model read Room 204, identified classroom objects and compared the second photo with the earlier note. An initial comparison missed the gap between bag and desk. After clarifying the note and instructions, a repeat identified the gap and left identity uncertain. Results may vary. |
+| Sarvam | A fresh request returned playable MP3 audio. Browser voice remains available when supported. |
+| Hindsight | An authenticated read-only recall succeeded. The automated suite uses isolated data and simulated cloud responses for saves and deletions. |
+
+Physical microphone and camera testing, independent screen reader testing and public deployment verification remain open.
 
 ## Privacy, safety and limits
 
